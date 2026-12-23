@@ -42,6 +42,28 @@ def test_adjust_points_coordinates_to_client_scaling_factor() -> None:
     assert result == [{"x": 100.0, "y": 200.0}, {"x": 160.0, "y": 240.0}]
 
 
+def test_adjust_points_coordinates_to_client_scaling_factor_with_covariance() -> None:
+    # given
+    points = [
+        {"x": 50, "y": 100, "covariance": [[4.0, 1.0], [1.0, 8.0]]},
+        {"x": 80, "y": 120, "covariance": None},
+        {"x": 50, "y": 100},
+    ]
+
+    # when
+    result = adjust_points_coordinates_to_client_scaling_factor(
+        points=points,
+        scaling_factor=0.5,
+    )
+
+    # then
+    assert result == [
+        {"x": 100, "y": 200, "covariance": [[16.0, 4.0], [4.0, 32.0]]},
+        {"x": 160, "y": 240, "covariance": None},
+        {"x": 100, "y": 200},
+    ]
+
+
 def test_adjust_bbox_coordinates_to_client_scaling_factor() -> None:
     # given
     bbox = {

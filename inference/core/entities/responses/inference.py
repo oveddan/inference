@@ -180,6 +180,10 @@ class Keypoint(Point):
     )
     class_id: int = Field(description="Identifier of keypoint.")
     class_name: str = Field(alias="class", description="Type of keypoint.")
+    covariance: Optional[List[List[float]]] = Field(
+        default=None,
+        description="2x2 covariance matrix of the keypoint position, in pixels squared. Present only if the model predicts it.",
+    )
 
 
 class KeypointsPrediction(ObjectDetectionPrediction):

@@ -381,6 +381,12 @@ def adjust_points_coordinates_to_client_scaling_factor(
     for point in points:
         point["x"] = point["x"] / scaling_factor
         point["y"] = point["y"] / scaling_factor
+        if point.get("covariance") is not None:
+            # covariance is in pixels squared, so it scales with the factor squared
+            point["covariance"] = [
+                [value / scaling_factor**2 for value in row]
+                for row in point["covariance"]
+            ]
         result.append(point)
     return result
 

@@ -1367,6 +1367,11 @@ class InferenceModelsKeyPointsDetectionAdapter(Model):
             keypoints_xy = keypoints.xy.detach().cpu().tolist()
             keypoints_class_id = keypoints.class_id.detach().cpu().tolist()
             keypoints_confidence = keypoints.confidence.detach().cpu().tolist()
+            keypoints_covariance = (
+                keypoints.covariance.detach().cpu().tolist()
+                if keypoints.covariance is not None
+                else [None] * len(keypoints_xy)
+            )
             predictions: List[KeypointsPrediction] = []
 
             for (
@@ -1376,6 +1381,7 @@ class InferenceModelsKeyPointsDetectionAdapter(Model):
                 instance_keypoints_xy,
                 instance_keypoints_class_id,
                 instance_keypoints_confidence,
+                instance_keypoints_covariance,
             ) in zip(
                 xyxy,
                 confs,
@@ -1383,6 +1389,7 @@ class InferenceModelsKeyPointsDetectionAdapter(Model):
                 keypoints_xy,
                 keypoints_class_id,
                 keypoints_confidence,
+                keypoints_covariance,
             ):
                 cx = (float(x1) + float(x2)) / 2.0
                 cy = (float(y1) + float(y2)) / 2.0
@@ -1413,6 +1420,7 @@ class InferenceModelsKeyPointsDetectionAdapter(Model):
                             instance_keypoints_confidence=instance_keypoints_confidence,
                             instance_keypoints_class_id=instance_keypoints_class_id,
                             key_points_classes=key_points_classes,
+                            instance_keypoints_covariance=instance_keypoints_covariance,
                         ),
                     )
                 )
@@ -1466,6 +1474,9 @@ def model_keypoints_to_response(
     instance_keypoints_confidence: List[float],  # (instance_key_points, )
     instance_keypoints_class_id: int,
     key_points_classes: List[List[str]],
+    instance_keypoints_covariance: Optional[
+        List[List[List[float]]]
+    ] = None,  # (instance_key_points, 2, 2)
 ) -> List[Keypoint]:
     keypoint_classes = key_points_classes[instance_keypoints_class_id]
     results = []
@@ -1474,11 +1485,18 @@ def model_keypoints_to_response(
     ):
         if confidence <= 0.0:
             continue
+        covariance = None
+        if instance_keypoints_covariance is not None:
+            covariance = instance_keypoints_covariance[keypoint_class_id]
+            # undefined covariance is NaN, which is not valid JSON
+            if not np.isfinite(covariance).all():
+                covariance = None
         keypoint = Keypoint(
             x=x,
             y=y,
             confidence=confidence,
             class_id=keypoint_class_id,
+            covariance=covariance,
             **{"class": keypoint_class_name},
         )
         results.append(keypoint)

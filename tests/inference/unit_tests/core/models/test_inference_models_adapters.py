@@ -1,5 +1,6 @@
 """Unit tests for inference.core.models.inference_models_adapters."""
 
+import json
 from collections import deque
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -18,10 +19,12 @@ from inference.core.entities.responses.inference import (
     InstanceSegmentationInferenceResponseDC,
 )
 from inference.core.exceptions import InvalidMaskDecodeArgument, PostProcessingError
+from inference.core.interfaces.http.orjson_utils import orjson_response
 from inference.core.models.inference_models_adapters import (
     InferenceModelsClassificationAdapter,
     InferenceModelsDepthEstimationAdapter,
     InferenceModelsInstanceSegmentationAdapter,
+    InferenceModelsKeyPointsDetectionAdapter,
     InferenceModelsObjectDetectionAdapter,
     _fixed_input_hw_from_backend,
     _supports_independent_stage_execution,
@@ -32,7 +35,9 @@ from inference.core.models.inference_models_adapters import (
 from inference.models.aliases import CLASSIFICATION_ALIASES
 from inference_models import (
     ClassificationPrediction,
+    Detections,
     InstanceDetections,
+    KeyPoints,
     MultiLabelClassificationPrediction,
 )
 from inference_models.models.auto_loaders.entities import PreProcessingOverrides
@@ -1554,3 +1559,148 @@ def test_empty_rle_model_output_preserves_http_grid(response_format, factor, cro
     assert empty.mask_metadata == populated.mask_metadata
     assert empty.mask_metadata.scale_x == image_size[1] / expected_size[1]
     assert empty.mask_metadata.scale_y == image_size[0] / expected_size[0]
+
+
+def _keypoints_adapter(
+    key_points: KeyPoints,
+) -> InferenceModelsKeyPointsDetectionAdapter:
+    adapter = InferenceModelsKeyPointsDetectionAdapter.__new__(
+        InferenceModelsKeyPointsDetectionAdapter
+    )
+    adapter.class_names = ["person", "pole"]
+    detections = Detections(
+        xyxy=torch.tensor([[0, 0, 10, 10]] * len(key_points), dtype=torch.int32),
+        confidence=torch.full((len(key_points),), 0.9),
+        class_id=key_points.class_id,
+    )
+    adapter._model = SimpleNamespace(
+        key_points_classes=[["head", "hand", "foot"], ["top", "bottom"]],
+        post_process=lambda predictions, metadata, **kwargs: (
+            [key_points],
+            [detections],
+        ),
+    )
+    return adapter
+
+
+def test_keypoints_adapter_postprocess_aligns_covariance_with_keypoints() -> None:
+    # given
+    # the first keypoint of "person" is suppressed and the last slot of "pole"
+    # is padding, so response position differs from the keypoint slot
+    undefined = [[float("nan"), float("nan")], [float("nan"), float("nan")]]
+    adapter = _keypoints_adapter(
+        KeyPoints(
+            xy=torch.tensor([[[0, 0], [3, 4], [5, 6]], [[7, 8], [9, 10], [0, 0]]]),
+            class_id=torch.tensor([0, 1]),
+            confidence=torch.tensor([[0.0, 0.9, 0.8], [0.7, 0.6, 0.0]]),
+            covariance=torch.tensor(
+                [
+                    [undefined, [[2.0, 0.5], [0.5, 3.0]], [[4.0, 0.5], [0.5, 5.0]]],
+                    [[[6.0, 0.5], [0.5, 7.0]], [[8.0, 0.5], [0.5, 9.0]], undefined],
+                ]
+            ),
+        )
+    )
+    metadata = SimpleNamespace(original_size=SimpleNamespace(height=20, width=30))
+
+    # when
+    responses = adapter.postprocess(None, [metadata])
+
+    # then
+    person, pole = responses[0].predictions
+    assert [(k.class_name, k.x, k.covariance) for k in person.keypoints] == [
+        ("hand", 3, [[2.0, 0.5], [0.5, 3.0]]),
+        ("foot", 5, [[4.0, 0.5], [0.5, 5.0]]),
+    ]
+    assert [(k.class_name, k.x, k.covariance) for k in pole.keypoints] == [
+        ("top", 7, [[6.0, 0.5], [0.5, 7.0]]),
+        ("bottom", 9, [[8.0, 0.5], [0.5, 9.0]]),
+    ]
+
+
+def test_keypoints_adapter_postprocess_when_model_does_not_predict_covariance() -> None:
+    # given
+    adapter = _keypoints_adapter(
+        KeyPoints(
+            xy=torch.tensor([[[1, 2], [3, 4]]]),
+            class_id=torch.tensor([1]),
+            confidence=torch.tensor([[0.5, 0.0]]),
+        )
+    )
+    metadata = SimpleNamespace(original_size=SimpleNamespace(height=20, width=30))
+
+    # when
+    responses = adapter.postprocess(None, [metadata])
+
+    # then
+    keypoints = responses[0].predictions[0].keypoints
+    assert [k.model_dump(by_alias=True, exclude_none=True) for k in keypoints] == [
+        {"x": 1.0, "y": 2.0, "confidence": 0.5, "class_id": 0, "class": "top"}
+    ]
+
+
+def test_keypoints_adapter_postprocess_omits_undefined_covariance() -> None:
+    # given
+    adapter = _keypoints_adapter(
+        KeyPoints(
+            xy=torch.tensor([[[1, 2], [3, 4]]]),
+            class_id=torch.tensor([1]),
+            confidence=torch.tensor([[0.9, 0.8]]),
+            covariance=torch.tensor(
+                [[[[float("nan"), 0.5], [0.5, 1.0]], [[2.0, 0.5], [0.5, 3.0]]]]
+            ),
+        )
+    )
+    metadata = SimpleNamespace(original_size=SimpleNamespace(height=20, width=30))
+
+    # when
+    responses = adapter.postprocess(None, [metadata])
+
+    # then
+    keypoints = responses[0].predictions[0].keypoints
+    assert [k.covariance for k in keypoints] == [None, [[2.0, 0.5], [0.5, 3.0]]]
+
+
+def test_keypoints_adapter_http_response_contains_covariance() -> None:
+    # given
+    adapter = _keypoints_adapter(
+        KeyPoints(
+            xy=torch.tensor([[[1, 2], [3, 4]]]),
+            class_id=torch.tensor([1]),
+            confidence=torch.tensor([[0.9, 0.8]]),
+            covariance=torch.tensor(
+                [[[[2.0, 0.5], [0.5, 3.0]], [[4.0, -0.5], [-0.5, 5.0]]]]
+            ),
+        )
+    )
+    metadata = SimpleNamespace(original_size=SimpleNamespace(height=20, width=30))
+
+    # when
+    response = orjson_response(adapter.postprocess(None, [metadata])[0])
+
+    # then
+    keypoints = json.loads(response.body)["predictions"][0]["keypoints"]
+    assert [(k["class"], k["covariance"]) for k in keypoints] == [
+        ("top", [[2.0, 0.5], [0.5, 3.0]]),
+        ("bottom", [[4.0, -0.5], [-0.5, 5.0]]),
+    ]
+
+
+def test_keypoints_adapter_http_response_omits_missing_covariance() -> None:
+    # given
+    adapter = _keypoints_adapter(
+        KeyPoints(
+            xy=torch.tensor([[[1, 2], [3, 4]]]),
+            class_id=torch.tensor([1]),
+            confidence=torch.tensor([[0.9, 0.8]]),
+        )
+    )
+    metadata = SimpleNamespace(original_size=SimpleNamespace(height=20, width=30))
+
+    # when
+    response = orjson_response(adapter.postprocess(None, [metadata])[0])
+
+    # then
+    keypoints = json.loads(response.body)["predictions"][0]["keypoints"]
+    assert len(keypoints) == 2
+    assert all("covariance" not in k for k in keypoints)
